@@ -346,23 +346,39 @@ sparse_attn_decode_interface(
 
     // Fixed split-KV path for the common gfx938 FP8 sparse case. This keeps
     // the existing FP8 math but removes scheduler metadata construction.
+    // MODEL1 (d_qk=512) is the DSV4 path: allow topk_length + extra_kv, which
+    // the dynamic scheduler already handled; fixed-split skips metadata build.
+    // V32 (d_qk=576) keeps the stricter no-extra gate.
     const bool disable_fixed_split =
         std::getenv("FLASH_MLA_FP8_DISABLE_FIXED_SPLIT") != nullptr;
+    const bool is_model1 = (d_qk == 512);
+    const bool is_v32 = (d_qk == 576);
+    // MODEL1: prefer fixed-split on DSA/extra or large topk. Tiny SWA
+    // (topk=128, no extra) regresses vs the dynamic tile scheduler.
+    const bool model1_fixed_ok =
+        is_model1 && (have_extra_kcache || topk >= 256);
+    const bool v32_fixed_ok =
+        is_v32 && !have_extra_kcache && !have_extra_topk_length;
     const bool use_fixed_split =
         !disable_fixed_split &&
         arch.is_gfx938() &&
-        d_qk == 576 &&
-        !have_extra_kcache &&
-        !have_extra_topk_length &&
-        topk % 64 == 0;
+        topk % 64 == 0 &&
+        (model1_fixed_ok || v32_fixed_ok);
     if (use_fixed_split) {
-        const int total_blocks = topk / 64;
+        int total_blocks = topk / 64;
+        if (is_model1 && have_extra_kcache) {
+            // Match get_cur_req_info: pad extra_topk up to TOPK_BLOCK_SIZE.
+            total_blocks += std::max(hytlass::ceil_div(extra_topk, 64), 0);
+        }
+        total_blocks = std::max(total_blocks, 1);
         int fixed_num_splits;
         if (const char* value = std::getenv("FLASH_MLA_FP8_FIXED_SPLITS")) {
             fixed_num_splits = std::atoi(value);
         } else {
             const int head_groups = std::max(hytlass::ceil_div(h_q, 64), 1);
-            const int target_ctas = h_q <= 16 ? 128 : 32;
+            // MODEL1 DSA+extra: slightly higher CTA target for long-tail.
+            const int target_ctas = is_model1 ? (h_q <= 16 ? 256 : 64)
+                                             : (h_q <= 16 ? 128 : 32);
             fixed_num_splits = std::max(
                 target_ctas / std::max(b * s_q * head_groups, 1), 1);
         }

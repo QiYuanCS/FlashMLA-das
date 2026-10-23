@@ -696,15 +696,25 @@ __device__ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::devfunc
     const int batch_idx = split_linear_idx / params.fixed_num_splits;
     if (batch_idx >= params.b) return;
 
-    // 逐请求有效 token 数：动态 topk 时按 topk_length 截断，否则回到全量 topk。
+    // Match get_cur_req_info block accounting (incl. MODEL1 extra_kv) so fixed
+    // splits cover the same KV range as the dynamic tile scheduler.
     // max(...,1) 保证零有效 token 也至少调度 1 个 block，由 lane 掩码产出 lse=+inf。
-    int total_blocks;
+    int total_topk_padded;
     if constexpr (HAVE_TOPK_LENGTH) {
         const int req_topk = std::min((int)params.topk_length[batch_idx], params.topk);
-        total_blocks = std::max(hute::ceil_div(req_topk, TOPK_BLOCK_SIZE), 1);
+        total_topk_padded = max(ku::ceil(req_topk, (int)TOPK_BLOCK_SIZE), (int)TOPK_BLOCK_SIZE);
     } else {
-        total_blocks = params.topk / TOPK_BLOCK_SIZE;
+        total_topk_padded = params.topk;
     }
+    if constexpr (MODEL_TYPE == ModelType::MODEL1) {
+        if (params.extra_kv != nullptr) {
+            int extra_topk_length = params.extra_topk_length
+                ? __ldg(params.extra_topk_length + batch_idx)
+                : params.extra_topk;
+            total_topk_padded += ku::ceil(extra_topk_length, (int)TOPK_BLOCK_SIZE);
+        }
+    }
+    const int total_blocks = std::max(total_topk_padded / TOPK_BLOCK_SIZE, 1);
     const int blocks_per_split = hute::ceil_div(total_blocks, params.fixed_num_splits);
 
     DecodingSchedMeta fixed_meta{};
@@ -772,8 +782,14 @@ void KernelTemplate<MODEL_TYPE, NUM_HEADS, HAVE_TOPK_LENGTH>::run_fixed_split(
     if constexpr (MODEL_TYPE == ModelType::MODEL1) {
         constexpr int BYTES_PER_TOKEN = HEAD_DIM_NOPE + 2*HEAD_DIM_ROPE + 8;
         KU_ASSERT(params.stride_kv_row == BYTES_PER_TOKEN);
-        KU_ASSERT(params.extra_kv == nullptr);
-        KU_ASSERT(params.topk_length == nullptr);
+        // MODEL1 fixed-split now mirrors the dynamic path: topk_length and
+        // extra_kv are supported (DSV4 SWA + DSA compress layers).
+        KU_ASSERT((params.topk_length != nullptr) == HAVE_TOPK_LENGTH,
+                  "MODEL1 topk_length must match the HAVE_TOPK_LENGTH instantiation");
+        if (params.extra_kv != nullptr) {
+            KU_ASSERT(params.stride_extra_kv_row == BYTES_PER_TOKEN,
+                      "Each page block in extra KV cache must be contiguous for MODEL1 fixed-split");
+        }
     } else {
         KU_ASSERT(params.extra_kv == nullptr, "V3.2 does not support extra KV cache");
         KU_ASSERT((params.topk_length != nullptr) == HAVE_TOPK_LENGTH, "V3.2 topk_length must match the HAVE_TOPK_LENGTH instantiation");
