@@ -304,7 +304,14 @@ sparse_attn_decode_interface(
     }
     constexpr int max_sched_meta_smem_size = 64 * 1024;
     bool sched_meta_smem_overflow = sizeof(int) * (static_cast<int64_t>(b) * 5 + 1) > max_sched_meta_smem_size;
-    bool use_no_split_kv = force_no_split_kv || sched_meta_smem_overflow;
+    // Dynamic-path SWA-only layers still go through the tile scheduler. Once
+    // the token grid already fills the device, split-KV + combine is pure
+    // overhead (same rule as dense_decode's b>=128 no-split).
+    const int head_groups_for_occ = std::max(hytlass::ceil_div(h_q, 64), 1);
+    const int decode_tokens = std::max(b * s_q * head_groups_for_occ, 1);
+    const bool batch_fills_sms = decode_tokens >= std::max(arch.num_sms, 1);
+    bool use_no_split_kv =
+        force_no_split_kv || sched_meta_smem_overflow || batch_fills_sms;
     if (use_no_split_kv) {
         constexpr int max_grid_z = 65535;
         impl_meta.num_sm_parts = std::min(b, max_grid_z);
@@ -346,6 +353,10 @@ sparse_attn_decode_interface(
 
     // Fixed split-KV path for the common gfx938 FP8 sparse case. This keeps
     // the existing FP8 math but removes scheduler metadata construction.
+    // NOTE: Instantiations live in model1_persistent_h*.cu; the exported
+    // symbol is still flash_fwd_fixed_splitkv_mla_fp8_sparse -- there is no
+    // separate "persistent" decode kernel. Combine runs only when
+    // fixed_num_splits > 1; prefer splits==1 whenever occupancy allows.
     // MODEL1 (d_qk=512) is the DSV4 path: allow topk_length + extra_kv, which
     // the dynamic scheduler already handled; fixed-split skips metadata build.
     // V32 (d_qk=576) keeps the stricter no-extra gate.
@@ -375,12 +386,35 @@ sparse_attn_decode_interface(
         if (const char* value = std::getenv("FLASH_MLA_FP8_FIXED_SPLITS")) {
             fixed_num_splits = std::atoi(value);
         } else {
-            const int head_groups = std::max(hytlass::ceil_div(h_q, 64), 1);
-            // MODEL1 DSA+extra: slightly higher CTA target for long-tail.
-            const int target_ctas = is_model1 ? (h_q <= 16 ? 256 : 64)
-                                             : (h_q <= 16 ? 128 : 32);
-            fixed_num_splits = std::max(
-                target_ctas / std::max(b * s_q * head_groups, 1), 1);
+            const int tokens = decode_tokens;
+            const int num_sms = std::max(arch.num_sms, 1);
+            // Fill the device once. Extra splits only help when tokens <
+            // num_sms; beyond that combine is pure overhead.
+            if (tokens >= num_sms) {
+                fixed_num_splits = 1;
+            } else {
+                const int target_ctas = is_model1
+                    ? (h_q <= 16 ? num_sms * 4 : num_sms)
+                    : (h_q <= 16 ? num_sms * 2 : std::max(num_sms / 2, 1));
+                fixed_num_splits = std::max(target_ctas / tokens, 1);
+            }
+            // Cap by work-per-split: DSA MODEL1 topk-block count is short
+            // (SWA128+C4512 => ~10 blocks). Tiny partitions + combine lose
+            // to a single CTA sweeping all blocks. dense_decode uses a
+            // similar partition_block_nums<=4 no-split rule.
+            const int min_blocks_per_split = is_model1 ? 4 : 2;
+            const int max_by_work =
+                std::max(total_blocks / min_blocks_per_split, 1);
+            fixed_num_splits = std::min(fixed_num_splits, max_by_work);
+            // Optional hard cap (e.g. FLASH_MLA_FP8_MAX_FIXED_SPLITS=1 to
+            // force no-combine for A/B).
+            if (const char* max_splits_env =
+                    std::getenv("FLASH_MLA_FP8_MAX_FIXED_SPLITS")) {
+                const int max_splits = std::atoi(max_splits_env);
+                if (max_splits >= 1) {
+                    fixed_num_splits = std::min(fixed_num_splits, max_splits);
+                }
+            }
         }
         fixed_num_splits = std::max(1, std::min(fixed_num_splits, total_blocks));
         const int fixed_partition_blocks =
