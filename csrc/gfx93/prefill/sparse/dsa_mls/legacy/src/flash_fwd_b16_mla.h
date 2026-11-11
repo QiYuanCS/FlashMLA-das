@@ -290,7 +290,7 @@ __forceinline__ __device__ void flash_mla_dsa_prefill_h64_body(const Params para
 #endif
 }
 
-template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_prefix, bool Is_causal, bool Is_even_MN, bool Is_even_K, bool Return_softmax, bool Is_MTP, int Layout, bool NeedIndexGuard, typename Params>
+template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_prefix, bool Is_causal, bool Is_even_MN, bool Is_even_K, bool Return_softmax, bool Is_MTP, int Layout, bool NeedIndexGuard, bool HasTopkLength, typename Params>
 __global__ void __launch_bounds__(256, 1) flash_mla_dsa_prefill_h64_topk2048_fast_kernel(const Params params) {
 #if defined(__gfx938__)
     using Element           = typename Kernel_traits::Element;
@@ -306,6 +306,7 @@ __global__ void __launch_bounds__(256, 1) flash_mla_dsa_prefill_h64_topk2048_fas
     constexpr int WARP_N    = Kernel_traits::kWaveN;
     constexpr int STAGES    = Kernel_traits::STAGES;
     constexpr int WARP_NUM  = kBlockM / WARP_M;
+    constexpr int kMaxTopkBlocks = 2048 / kBlockN;  // 32 when kBlockN=64
 
     {
         const int bidh = blockIdx.y;
@@ -335,9 +336,21 @@ __global__ void __launch_bounds__(256, 1) flash_mla_dsa_prefill_h64_topk2048_fas
         const int linear_q_start = m_block * kBlockM;
         const int query_idx = linear_q_start / params.ngroups;
         const int q_head_start = linear_q_start - query_idx * params.ngroups;
-        constexpr int real_topk = 2048;
+        // HasTopkLength: honor per-query topk_length on the fast D576 schedule
+        // instead of falling back to the ~10x slower topk1024 length body.
+        int real_topk;
+        int n_block_max;
+        if constexpr (HasTopkLength) {
+            real_topk = params.topk_length ? params.topk_length[query_idx] : params.topk;
+            real_topk = real_topk < 0 ? 0 : (real_topk > 2048 ? 2048 : real_topk);
+            n_block_max = real_topk == 0 ? 0 : ceil_div(real_topk, kBlockN);
+            if (n_block_max > kMaxTopkBlocks) n_block_max = kMaxTopkBlocks;
+        } else {
+            real_topk = 2048;
+            n_block_max = kMaxTopkBlocks;
+        }
         const int n_block_min = 0;
-        int n_block_max = real_topk / kBlockN;
+        const int n_block_mid = n_block_max < 16 ? n_block_max : 16;
 
         // 计算数据跨度
         int seqlen_q_stride = params.q_head_stride;
@@ -377,24 +390,45 @@ __global__ void __launch_bounds__(256, 1) flash_mla_dsa_prefill_h64_topk2048_fas
         int lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 4 * 64);
         int g_offset_v = tid * 4;
         int g_offset_s = warp_id * 256;
-        inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
         int fallback_index = 0;
-        if constexpr (NeedIndexGuard) {
-            flash::wait_buffer_data_arrived<true>(0);
-            int index_offset = warp_id * 256 + tid * 4;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int local_index = index_offset + i;
-                int index_value = index_lds[local_index];
-                index_lds[local_index] = (index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
-            }
-            flash::wait_all_warp_arrived();
+        if (n_block_mid > 0) {
+            inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
+            // Always sanitize indices when length-bounded; also when NeedIndexGuard.
+            if constexpr (NeedIndexGuard || HasTopkLength) {
+                flash::wait_buffer_data_arrived<true>(0);
+                int index_offset = warp_id * 256 + tid * 4;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int local_index = index_offset + i;
+                    int index_value = index_lds[local_index];
+                    const bool past_length = HasTopkLength && (local_index >= real_topk);
+                    index_lds[local_index] = (past_length || index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
+                }
+                flash::wait_all_warp_arrived();
 
-            int fallback_index_v = index_lds[0];
-            fallback_index = __builtin_amdgcn_readfirstlane(fallback_index_v);
+                // index_lds[0] may be -1 on ragged rows (short topk_length). Using
+                // it as the gather fallback aborts the whole CTA and corrupts out.
+                // Pick the first in-bounds index from the loaded window instead.
+                __shared__ int smem_fallback_index;
+                if (threadIdx.x == 0) {
+                    int fb = -1;
+                    #pragma unroll 1
+                    for (int i = 0; i < 1024; ++i) {
+                        const int v = index_lds[i];
+                        if (v >= 0 && v < params.seqlen_k) {
+                            fb = v;
+                            break;
+                        }
+                    }
+                    smem_fallback_index = fb;
+                }
+                flash::wait_all_warp_arrived();
+                fallback_index = smem_fallback_index;
 
-            if (fallback_index < 0 || fallback_index >= params.seqlen_k) {
-                return;
+                if (fallback_index < 0 || fallback_index >= params.seqlen_k) {
+                    // No valid keys for this query tile (e.g. topk_length==0).
+                    return;
+                }
             }
         }
 
@@ -446,10 +480,12 @@ __global__ void __launch_bounds__(256, 1) flash_mla_dsa_prefill_h64_topk2048_fas
 
         qk_load_q(q_ptr, q_ptr, k_ptr_buffer, v_ptr_buffer, q_lds, k_lds, v_lds, q_reg, warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_ptr, params.k_batch_stride, params.v_batch_stride, warp_seqq_limit);
 
-        auto qk_indexed = &qk_mla_dsa_h64_topk2048_fast_d576<NeedIndexGuard, kHeadDim, kHeadDimV, kBlockM, kBlockN, 64, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN, Is_FlashMLA>;
-        auto pv_indexed = &pv_mla_dsa_h64_topk2048_fast_d576<NeedIndexGuard, false, kHeadDim, kHeadDimV, kBlockM, 256, kBlockN, WARP_M, 256, STAGES, Element, ElementAccum, Is_even_MN>;
+        // NeedIndexGuard OR HasTopkLength both require invalid-index masking in QK/PV.
+        constexpr bool GuardIndices = NeedIndexGuard || HasTopkLength;
+        auto qk_indexed = &qk_mla_dsa_h64_topk2048_fast_d576<GuardIndices, kHeadDim, kHeadDimV, kBlockM, kBlockN, 64, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN, Is_FlashMLA>;
+        auto pv_indexed = &pv_mla_dsa_h64_topk2048_fast_d576<GuardIndices, false, kHeadDim, kHeadDimV, kBlockM, 256, kBlockN, WARP_M, 256, STAGES, Element, ElementAccum, Is_even_MN>;
 
-        for (int n_block_loop = n_block_min; n_block_loop < 16; ++n_block_loop) {
+        for (int n_block_loop = n_block_min; n_block_loop < n_block_mid; ++n_block_loop) {
 
             int warp_offset_in_seqkv = n_block_loop * kBlockN;
             int warp_seqkv_limit     = Is_even_MN ? 0: actual_seqlen_k - warp_offset_in_seqkv;
@@ -460,7 +496,7 @@ __global__ void __launch_bounds__(256, 1) flash_mla_dsa_prefill_h64_topk2048_fas
                 qk_indexed(q_ptr, q_ptr, k_ptr_buffer, v_base_ptr, q_lds, k_lds, v_lds, q_reg, s_reg, warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_lds, fallback_index, params.k_batch_stride, params.v_batch_stride, n_block_loop, warp_seqq_limit, warp_seqkv_limit);
             }
 
-            if constexpr (NeedIndexGuard) {
+            if constexpr (GuardIndices) {
                 prefill_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1/* M_MMAC_COUNT */>(s_reg, index_lds, warp_offset_in_seqkv, real_topk);
             }
 
@@ -472,44 +508,49 @@ __global__ void __launch_bounds__(256, 1) flash_mla_dsa_prefill_h64_topk2048_fas
             pv_indexed(k_base_ptr, k_ptr, v_ptr_buffer, q_lds, k_lds, v_lds, p_reg, acc_o, warp_id, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_lds, fallback_index, params.v_batch_stride, n_block_loop, warp_seqq_limit, warp_seqkv_limit);
         }
 
-        lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 4 * 64);
-        g_offset_v = tid * 4;
-        g_offset_s = 1024 + warp_id * 256;
-        inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
-        flash::wait_buffer_data_arrived<true>(0);
-        if constexpr (NeedIndexGuard) {
-            int index_offset = warp_id * 256 + tid * 4;
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int local_index = index_offset + i;
-                int index_value = index_lds[local_index];
-                index_lds[local_index] = (index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
-            }
-            flash::wait_all_warp_arrived();
-        }
-
-        for (int n_block_loop = 16; n_block_loop < n_block_max; ++n_block_loop) {
-
-            int warp_offset_in_seqkv = n_block_loop * kBlockN;
-            int warp_seqkv_limit     = Is_even_MN ? 0: actual_seqlen_k - warp_offset_in_seqkv;
-            int n_loop_real = n_block_loop - 16;
-
-            vec4_Accum<ElementAccum> s_reg[(WARP_M / 16) * (kBlockN / 32)][2];
-
-            if constexpr (Is_FlashMLA) {
-                qk_indexed(q_ptr, q_ptr, k_ptr_buffer, v_base_ptr, q_lds, k_lds, v_lds, q_reg, s_reg, warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_lds, fallback_index, params.k_batch_stride, params.v_batch_stride, n_loop_real, warp_seqq_limit, warp_seqkv_limit);
+        if (n_block_max > 16) {
+            lds_offset = __builtin_amdgcn_readfirstlane(warp_id * 4 * 64);
+            g_offset_v = tid * 4;
+            g_offset_s = 1024 + warp_id * 256;
+            inline_buffer_load_dwordx4_lds(index_lds, index_ptr_buffer, lds_offset, g_offset_s, g_offset_v);
+            flash::wait_buffer_data_arrived<true>(0);
+            if constexpr (GuardIndices) {
+                int index_offset = warp_id * 256 + tid * 4;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int local_index = index_offset + i;
+                    // Second window maps to absolute topk indices [1024, 2048).
+                    const int abs_index = local_index + 1024;
+                    int index_value = index_lds[local_index];
+                    const bool past_length = HasTopkLength && (abs_index >= real_topk);
+                    index_lds[local_index] = (past_length || index_value < 0 || index_value >= params.seqlen_k) ? -1 : index_value;
+                }
+                flash::wait_all_warp_arrived();
             }
 
-            if constexpr (NeedIndexGuard) {
-                prefill_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1/* M_MMAC_COUNT */>(s_reg, index_lds, warp_offset_in_seqkv, real_topk);
+            for (int n_block_loop = 16; n_block_loop < n_block_max; ++n_block_loop) {
+
+                int warp_offset_in_seqkv = n_block_loop * kBlockN;
+                int warp_seqkv_limit     = Is_even_MN ? 0: actual_seqlen_k - warp_offset_in_seqkv;
+                int n_loop_real = n_block_loop - 16;
+
+                vec4_Accum<ElementAccum> s_reg[(WARP_M / 16) * (kBlockN / 32)][2];
+
+                if constexpr (Is_FlashMLA) {
+                    qk_indexed(q_ptr, q_ptr, k_ptr_buffer, v_base_ptr, q_lds, k_lds, v_lds, q_reg, s_reg, warp_id, seqlen_qv_stride, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_lds, fallback_index, params.k_batch_stride, params.v_batch_stride, n_loop_real, warp_seqq_limit, warp_seqkv_limit);
+                }
+
+                if constexpr (GuardIndices) {
+                    prefill_dsa_apply_mask_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN, 1/* M_MMAC_COUNT */>(s_reg, index_lds, warp_offset_in_seqkv, real_topk);
+                }
+
+                prefill_mla_softmax_rescale_o<false, Is_causal, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1/* M_MMAC_COUNT */>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
+
+                union_vec2_f16x2<Element> p_reg[(WARP_M / 16) * (kBlockN / 32)][2];
+                prefill_mla_convert_pk_type<WARP_M, kBlockN, Element, ElementAccum, 1/* M_MMAC_COUNT */>(p_reg, s_reg);
+
+                pv_indexed(k_base_ptr, k_ptr, v_ptr_buffer, q_lds, k_lds, v_lds, p_reg, acc_o, warp_id, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_lds, fallback_index, params.v_batch_stride, n_loop_real, warp_seqq_limit, warp_seqkv_limit);
             }
-
-            prefill_mla_softmax_rescale_o<false, Is_causal, vec4_Accum<ElementAccum>, vec_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, 1/* M_MMAC_COUNT */>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
-
-            union_vec2_f16x2<Element> p_reg[(WARP_M / 16) * (kBlockN / 32)][2];
-            prefill_mla_convert_pk_type<WARP_M, kBlockN, Element, ElementAccum, 1/* M_MMAC_COUNT */>(p_reg, s_reg);
-
-            pv_indexed(k_base_ptr, k_ptr, v_ptr_buffer, q_lds, k_lds, v_lds, p_reg, acc_o, warp_id, seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, index_lds, fallback_index, params.v_batch_stride, n_loop_real, warp_seqq_limit, warp_seqkv_limit);
         }
 
         vec_Accum<ElementAccum> lse[WARP_M / 16];

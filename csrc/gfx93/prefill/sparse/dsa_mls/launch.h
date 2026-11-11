@@ -73,18 +73,42 @@ static inline void launch_dsa_prefill(Flash_fwd_mla_params_dsa& params,
                                       hipStream_t stream) {
     if (params.topk == 2048) {
         constexpr bool CanUseFastTopk2048 = Headdim == 576 && HeaddimV == 512;
+        const bool has_topk_length = params.topk_length != nullptr;
+        const bool has_attn_sink = params.attn_sink != nullptr;
+
+        // Production SOTA (should_run only admits length==nullptr for D576+2048):
+        //   unguarded topk2048_fast.
+        // force_index_guard / length: debug or FORCE_DSA_MLS only — not default.
+        // attn_sink → topk1024.
         if constexpr (CanUseFastTopk2048) {
-            if (params.seqlen_k < params.topk) {
+            if (has_attn_sink) {
+                flash::flash_mla_dsa_prefill_h64_topk1024_kernel<
+                    Kernel_traits, true, Is_dropout, false, Is_causal,
+                    IsEvenMNConst, true, false, Is_MTP, 0, Flash_fwd_mla_params_dsa>
+                    <<<dimGrid, dimBlock, kDsaMlsH64SmemBytes, stream>>>(params);
+            } else if (params.force_index_guard || params.seqlen_k < params.topk) {
+                // Debug matguard / short-KV only.
                 flash::flash_mla_dsa_prefill_h64_topk2048_fast_kernel<
                     Kernel_traits, true, Is_dropout, false, Is_causal,
-                    IsEvenMNConst, true, false, Is_MTP, 0, true, Flash_fwd_mla_params_dsa>
+                    IsEvenMNConst, true, false, Is_MTP, 0, true, false, Flash_fwd_mla_params_dsa>
+                    <<<dimGrid, dimBlock, kDsaMlsH64SmemBytes, stream>>>(params);
+            } else if (has_topk_length) {
+                // Unreachable under default should_run; keep for FORCE_DSA_MLS.
+                flash::flash_mla_dsa_prefill_h64_topk1024_kernel<
+                    Kernel_traits, true, Is_dropout, false, Is_causal,
+                    IsEvenMNConst, true, false, Is_MTP, 0, Flash_fwd_mla_params_dsa>
                     <<<dimGrid, dimBlock, kDsaMlsH64SmemBytes, stream>>>(params);
             } else {
                 flash::flash_mla_dsa_prefill_h64_topk2048_fast_kernel<
                     Kernel_traits, true, Is_dropout, false, Is_causal,
-                    IsEvenMNConst, true, false, Is_MTP, 0, false, Flash_fwd_mla_params_dsa>
+                    IsEvenMNConst, true, false, Is_MTP, 0, false, false, Flash_fwd_mla_params_dsa>
                     <<<dimGrid, dimBlock, kDsaMlsH64SmemBytes, stream>>>(params);
             }
+        } else if (has_topk_length || has_attn_sink) {
+            flash::flash_mla_dsa_prefill_h64_topk1024_kernel<
+                Kernel_traits, true, Is_dropout, false, Is_causal,
+                IsEvenMNConst, true, false, Is_MTP, 0, Flash_fwd_mla_params_dsa>
+                <<<dimGrid, dimBlock, kDsaMlsH64SmemBytes, stream>>>(params);
         } else {
             flash::flash_mla_dsa_prefill_h64_kernel<
                 Kernel_traits, true, Is_dropout, false, Is_causal,

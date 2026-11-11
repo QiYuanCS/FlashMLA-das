@@ -198,6 +198,9 @@ struct SparseAttnFwdParams {
     int split_stride_lse_accum_split, split_stride_lse_accum_s_q;
     int split_stride_o_accum_split, split_stride_o_accum_s_q, split_stride_o_accum_h_q;
     bool split_decode_c_load;
+    // Set when host materializes ragged topk_length into indices=-1 and drops
+    // the length pointer so MLS topk2048_fast must run with NeedIndexGuard.
+    bool force_index_guard;
 };
 
 // We have some kernels that implement both prefill and decode modes in a single kernel (with different template instantiations). The following enum helps to distinguish the modes.

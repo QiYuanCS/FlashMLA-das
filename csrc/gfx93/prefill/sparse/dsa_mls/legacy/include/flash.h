@@ -431,6 +431,8 @@ struct Flash_fwd_mla_params_dsa {
     bool splitkv_use_fp32_as_accum;
     bool decode_use_c_load;
     bool splitkv_use_meta_dispatch;
+    // Host dropped topk_length after writing -1 sentinels into indices.
+    bool force_index_guard;
 
     // not used params
     float *__restrict__ scales_q_ptr;

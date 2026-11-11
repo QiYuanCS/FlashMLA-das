@@ -17,7 +17,8 @@ static inline bool can_run(const SparseAttnFwdParams& params) {
     if (params.h_kv != 1) return false;
     if (params.h_q != 64 && params.h_q != 128) return false;
     if (!(params.topk <= 1024 || params.topk == 2048)) return false;
-    if (params.topk == 2048 && (params.attn_sink != nullptr || params.topk_length != nullptr)) return false;
+    // Shape gate only. should_run further restricts D576+2048 to omit
+    // (length==nullptr); ragged stays phase1 until guard-fast is phase1-accurate.
     return true;
 }
 
@@ -34,8 +35,13 @@ static inline bool should_run(const SparseAttnFwdParams& params) {
         return true;
     }
 
+    // D576+2048: dense omit only (topk_length==nullptr) → unguarded topk2048_fast.
+    // Ragged (length present) stays on phase1: NeedIndexGuard/HasTopkLength/topk1024
+    // MLS paths still disagree with phase1 on out (~0.4–0.8) despite fallback fixes.
     if (params.d_qk == 576 && params.topk == 2048 &&
-        params.s_kv >= 24576) {
+        params.s_kv >= params.topk &&
+        params.attn_sink == nullptr &&
+        params.topk_length == nullptr) {
         return true;
     }
 
@@ -46,7 +52,7 @@ static inline Flash_fwd_mla_params_dsa make_kernel_params(const SparseAttnFwdPar
     if (!can_run(src)) {
         throw std::runtime_error(
             "DSA MLS sparse prefill only supports d_qk=512/576, d_v=512, "
-            "h_kv=1, h_q=64/128, topk<=1024 or topk=2048 without attn_sink/topk_length");
+            "h_kv=1, h_q=64/128, topk<=1024 or topk=2048");
     }
 
     Flash_fwd_mla_params_dsa dst;
@@ -118,6 +124,7 @@ static inline Flash_fwd_mla_params_dsa make_kernel_params(const SparseAttnFwdPar
     dst.splitkv_use_fp32_as_accum = false;
     dst.num_splits = 0;
     dst.partition_size = src.topk;
+    dst.force_index_guard = src.force_index_guard;
 
     return dst;
 }

@@ -213,16 +213,31 @@ def _should_use_full_topk_length_for_d576_sparse_prefill(
     attn_sink: Optional[torch.Tensor],
     topk_length: Optional[torch.Tensor],
 ) -> bool:
-    return (
-        _is_gfx938_tensor(q)
-        and q.shape[-1] == 576
-        and q.shape[1] in [64, 128]
-        and d_v == 512
-        and indices.shape[-1] == 2048
-        and kv.shape[0] >= 65536
-        and topk_length is None
-        and attn_sink is None
-    )
+    # Historically this injected a dense topk_length=2048 on long KV when the
+    # caller passed None. That forced phase1 (HAVE_TOPK_LENGTH) and blocked
+    # gfx938 DSA MLS topk2048_fast, which requires topk_length is None.
+    # Keep None so MLS can_run/should_run can select the fast path; ragged
+    # rows must still pass an explicit topk_length from the framework.
+    del q, kv, indices, d_v, attn_sink, topk_length
+    return False
+
+
+def _maybe_omit_dense_topk_length(
+    topk_length: Optional[torch.Tensor],
+    topk: int,
+) -> Optional[torch.Tensor]:
+    """Drop topk_length when every row already uses the full topk window.
+
+    Unlocks the constexpr-2048 fast kernel and index sort.
+    """
+    if topk_length is None:
+        return None
+    try:
+        if int(topk_length.min().item()) >= int(topk):
+            return None
+    except Exception:
+        return topk_length
+    return topk_length
 
 
 def _tensor_desc(t: Optional[torch.Tensor]) -> str:
@@ -476,7 +491,12 @@ def flash_mla_sparse_fwd(
         _should_use_full_topk_length_for_d576_sparse_prefill(q, kv, indices, d_v, attn_sink, topk_length)
     ):
         topk_length = torch.full((q.shape[0],), indices.shape[-1], dtype=torch.int32, device=indices.device)
-    elif (
+    # Dense full-window lengths → nullptr so constexpr fast path + sort can run.
+    # Ragged length materialize lives in C++ sparse_prefill_fwd (sglang HCU calls
+    # that entry raw and would bypass any Python-only rewrite).
+    if attn_sink is None:
+        topk_length = _maybe_omit_dense_topk_length(topk_length, indices.shape[-1])
+    if (
         not skip_sort_for_small_d576_gfx936
         and _should_sort_d576_sparse_prefill(q, kv, indices, d_v, attn_sink, topk_length)
     ):

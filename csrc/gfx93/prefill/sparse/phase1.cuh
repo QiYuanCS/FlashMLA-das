@@ -180,7 +180,14 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         }
     };
     if constexpr (IS_TOPK_2048 || CACHE_INDICES_IN_LDS) {
-        buffer_load_lds_indices(0, IS_TOPK_2048 ? 1024 : static_topk);
+        // Trace hot path: KernelTemplate_B_H_64<576,true,true,...> with
+        // HAVE_TOPK_LENGTH (omit miss_lengths dominant). Avoid loading the
+        // full first 1024-index window when topk_length is shorter.
+        int first_index_count = IS_TOPK_2048 ? 1024 : static_topk;
+        if constexpr (HAVE_TOPK_LENGTH) {
+            first_index_count = min(first_index_count, max(topk_length, 0));
+        }
+        buffer_load_lds_indices(0, first_index_count);
         __builtin_amdgcn_sched_barrier(0);
         asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
         __builtin_amdgcn_sched_barrier(0);
@@ -678,7 +685,12 @@ __device__ void KernelTemplate_B_H_64<D_QK, HAVE_TOPK_LENGTH, IS_TOPK_2048, USE_
         }
         if (num_topk_blocks > first_index_window_blocks)
         {
-            buffer_load_lds_indices(1, 1024);
+            // Second 1024-window: only fetch indices that topk_length needs.
+            int second_index_count = 1024;
+            if constexpr (HAVE_TOPK_LENGTH) {
+                second_index_count = min(1024, max(topk_length - 1024, 0));
+            }
+            buffer_load_lds_indices(1, second_index_count);
             __builtin_amdgcn_sched_barrier(0);
             asm volatile("s_waitcnt vmcnt(0) \n\t s_barrier\n\t");
             __builtin_amdgcn_sched_barrier(0);

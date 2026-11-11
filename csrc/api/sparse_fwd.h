@@ -128,6 +128,88 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
     // Allocate results and buffers
     at::cuda::CUDAGuard device_guard{(char)q.get_device()};
     auto opts = q.options();
+
+    // Live sglang HCU calls this C++ entry directly (raw_sparse_prefill_fwd).
+    //
+    // Fast path (default, same as prior dense_omit_stable):
+    //   all lengths>=topk + indices in-range → drop length → unguarded topk2048_fast.
+    // Ragged / any short row: keep length → phase1 (should_run needs length==nullptr).
+    //
+    // omit-split is OPT-IN (FLASH_MLA_ENABLE_OMIT_SPLIT). Default-on split added
+    // host sync (ge/sum) on every call and dual launch on mixed batches; e2e mixed16
+    // TTFT p50 rose 2.21→3.62 and tok/s 412→395 vs dense_omit_stable.
+    // Optional debug: FLASH_MLA_ENABLE_RAGGED_MATGUARD materialize→NeedIndexGuard.
+    at::Tensor indices_work = indices;
+    std::optional<at::Tensor> topk_length_work = topk_length;
+    bool force_index_guard = false;
+    static const bool enable_omit_split =
+        std::getenv("FLASH_MLA_ENABLE_OMIT_SPLIT") != nullptr;
+    static const bool enable_ragged_matguard =
+        std::getenv("FLASH_MLA_ENABLE_RAGGED_MATGUARD") != nullptr;
+    if (!attn_sink.has_value() && topk_length_work.has_value() &&
+        d_qk == 576 && d_v == 512 && topk == 2048 && s_kv >= topk &&
+        h_kv == 1 && (h_q == 64 || h_q == 128)) {
+        const at::Tensor& lengths = topk_length_work.value();
+        // One sync for the common all-full case (avoid ge()+sum() every call).
+        const int64_t min_len = lengths.min().item<int64_t>();
+        if (min_len >= topk) {
+            const auto amin = indices.amin().item<int64_t>();
+            const auto amax = indices.amax().item<int64_t>();
+            if (amin >= 0 && amax < static_cast<int64_t>(s_kv)) {
+                topk_length_work = std::nullopt;
+                have_topk_length = false;
+            }
+        } else if (enable_omit_split) {
+            // OPT-IN: peel full rows into omit; ragged rows keep length→phase1.
+            auto full_mask = lengths.ge(topk);
+            const int64_t n_full = full_mask.sum().item<int64_t>();
+            if (n_full > 0) {
+                auto full_rows = full_mask.nonzero().squeeze(1);
+                auto rag_rows = full_mask.logical_not().nonzero().squeeze(1);
+                auto ind_full = indices.index_select(0, full_rows);
+                const bool full_indices_ok =
+                    ind_full.amin().item<int64_t>() >= 0 &&
+                    ind_full.amax().item<int64_t>() < static_cast<int64_t>(s_kv);
+                if (full_indices_ok) {
+                    auto q_full = q.index_select(0, full_rows);
+                    auto q_rag = q.index_select(0, rag_rows);
+                    auto ind_rag = indices.index_select(0, rag_rows);
+                    auto len_rag = lengths.index_select(0, rag_rows);
+                    auto full_out = sparse_attn_prefill_interface(
+                        q_full, kv, ind_full, sm_scale, d_v, attn_sink, std::nullopt);
+                    auto rag_out = sparse_attn_prefill_interface(
+                        q_rag, kv, ind_rag, sm_scale, d_v, attn_sink, len_rag);
+                    at::Tensor out_merge = torch::empty({s_q, h_q, d_v}, q.options());
+                    at::Tensor lse_merge =
+                        torch::empty({s_q, h_q}, q.options().dtype(torch::kFloat));
+                    at::Tensor max_merge =
+                        torch::empty({s_q, h_q}, q.options().dtype(torch::kFloat));
+                    out_merge.index_copy_(0, full_rows, full_out[0]);
+                    max_merge.index_copy_(0, full_rows, full_out[1]);
+                    lse_merge.index_copy_(0, full_rows, full_out[2]);
+                    out_merge.index_copy_(0, rag_rows, rag_out[0]);
+                    max_merge.index_copy_(0, rag_rows, rag_out[1]);
+                    lse_merge.index_copy_(0, rag_rows, rag_out[2]);
+                    return {out_merge, max_merge, lse_merge};
+                }
+            }
+        } else if (enable_ragged_matguard) {
+            // DEBUG: materialize → NeedIndexGuard fast (known residual error).
+            indices_work = indices.contiguous().clone();
+            auto ar = torch::arange(
+                topk, indices_work.options().dtype(torch::kInt32));
+            auto past = ar.view({1, 1, topk}) >=
+                lengths.to(indices_work.device()).view({-1, 1, 1});
+            indices_work.masked_fill_(past, -1);
+            indices_work.masked_fill_(indices_work.lt(0), -1);
+            indices_work.masked_fill_(
+                indices_work.ge(static_cast<int32_t>(s_kv)), -1);
+            topk_length_work = std::nullopt;
+            have_topk_length = false;
+            force_index_guard = true;
+        }
+        // else: keep topk_length → phase1
+    }
     
     at::Tensor out = torch::empty({s_q, h_q, d_v}, opts);
     at::Tensor lse = torch::empty({s_q, h_q}, opts.dtype(torch::kFloat));
@@ -142,10 +224,10 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
     if (print_param) {
         fprintf(stderr, "[FlashMLA] [sparse_attn_prefill_interface] [%s] "
             "s_q = %d s_kv = %d h_q = %d h_kv = %d d_qk = %d "
-            "topk = %d have_topk_length = %d \n",
+            "topk = %d have_topk_length = %d force_index_guard = %d \n",
             arch.archName.c_str(), 
             s_q, s_kv, h_q, h_kv, d_qk,
-            topk, have_topk_length
+            topk, have_topk_length, (int)force_index_guard
         );
     }
     SparseAttnFwdParams params = {
@@ -154,13 +236,13 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
 
         (bf16*)q.data_ptr(),
         (bf16*)kv.data_ptr(),
-        (int*)indices.data_ptr(),
+        (int*)indices_work.data_ptr(),
         ku::get_optional_tensor_ptr<float>(attn_sink),
-        ku::get_optional_tensor_ptr<int>(topk_length),
+        ku::get_optional_tensor_ptr<int>(topk_length_work),
 
         int64_stride_to_int(q.stride(0)), int64_stride_to_int(q.stride(1)),
         int64_stride_to_int(kv.stride(0)), int64_stride_to_int(kv.stride(1)),
-        int64_stride_to_int(indices.stride(0)), int64_stride_to_int(indices.stride(1)),
+        int64_stride_to_int(indices_work.stride(0)), int64_stride_to_int(indices_work.stride(1)),
 
         (bf16*)out.data_ptr(),
         (float*)max_logits.data_ptr(),
@@ -176,6 +258,7 @@ static std::vector<at::Tensor> sparse_attn_prefill_interface(
         0, 0, 0,
         false
     };
+    params.force_index_guard = force_index_guard;
 
     const bool disable_small_d576_splitkv = std::getenv("FLASH_MLA_DISABLE_PREFILL_SPLITKV_SMALL") != nullptr;
     const bool use_small_d576_splitkv = (
